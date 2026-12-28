@@ -948,13 +948,30 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			return
 		default:
 		}
-		// 容量门控前置 + 慢轮询:被关住的槽位(超出当前并发设置)不解析 LLM 配置、
-		// 不做任何状态检查,只按 10 秒慢节奏确认"是否有空位"——空转开销趋近于零。
-		// 门生效延迟放宽到 ≤10s(用户要求:生效可以慢,不能占资源);活动槽位不受影响,
-		// 仍走下方原有的快速节奏。
+		// 容量门控前置 + 事件驱动:被关住的槽位(超出该任务生效并发)不解析 LLM 配置、
+		// 不做任何状态检查,阻塞等待唤醒广播(全局并发变更→Manager 广播;任务级覆盖
+		// 变更→Task 广播),平时零轮询零 CPU;60 秒兜底定时器防信号丢失(如直接改库)。
+		// 保存的瞬间被关住的槽位立刻醒来重查——热生效从"≤10 秒"变成"毫秒级"。
 		if slot := workerSlot(name); slot > e.effectiveWorkers(t) {
-			if sleepCtx(ctx, 10*time.Second) {
+			wake := e.m.WorkersWakeCh()
+			twake := t.TaskWorkersWakeCh()
+			fallback := time.NewTimer(60 * time.Second)
+			woken := ""
+			select {
+			case <-ctx.Done():
+				fallback.Stop()
 				return
+			case <-wake:
+				woken = "global"
+			case <-twake:
+				woken = "task"
+			case <-fallback.C:
+			}
+			fallback.Stop()
+			// 广播唤醒后本槽位若已放行,打一条一次性日志:确认热生效真实触达、
+			// 且能测出"保存→生效"的真实延迟。
+			if woken != "" && slot <= e.effectiveWorkers(t) {
+				log.Printf("[worker %s] 并发调整热生效,槽位放行(来源:%s)", name, woken)
 			}
 			continue
 		}
