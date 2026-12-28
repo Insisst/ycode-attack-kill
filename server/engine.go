@@ -746,7 +746,6 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
-	workers := e.m.Workers()
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -757,12 +756,16 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 1+workers)
+	// worker 常驻池固定拉满 MaxWorkerSlots 个循环，实际并发由 workerLoop 内的
+	// 容量门控（序号 ≤ m.Workers()）实时决定——设置保存后正在运行的任务立即
+	// 热生效（扩容:空闲槽位放行;缩容:超出槽位的 worker 当前意图跑完后待命），
+	// 无需重启任务。此前循环数量在任务启动时固定，设置只对之后启动的任务生效。
+	rt := e.registerTaskRoutines(ctx, t.ID, 1+MaxWorkerSlots)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
-	for i := 0; i < workers; i++ {
-		name := fmt.Sprintf("work#%d", i+1)
+	for i := 1; i <= MaxWorkerSlots; i++ {
+		name := fmt.Sprintf("work#%d", i)
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
 	}
 	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
@@ -919,6 +922,15 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	}
 }
 
+// workerSlot 解析 worker 名（work#N）里的槽位号；解析失败按 1 处理（永远放行）。
+func workerSlot(name string) int {
+	n, err := strconv.Atoi(strings.TrimPrefix(name, "work#"))
+	if err != nil || n <= 0 {
+		return 1
+	}
+	return n
+}
+
 func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 	for {
 		select {
@@ -953,6 +965,15 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 				return
 			}
 			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
+		}
+		// 工作并发热生效:槽位号超出当前设置(Workers())的 worker 在这里待命——
+		// 不领新意图,在跑的意图自然收尾;设置调大后空闲槽位立刻放行。每轮重读
+		// 设置(Manager.Workers 带 3s 缓存),保存后数秒内对运行中的任务生效。
+		if slot := workerSlot(name); slot > e.m.Workers() {
+			if sleepCtx(ctx, 2*time.Second) {
+				return
+			}
+			continue
 		}
 		if !e.beginTaskOperation(t.ID) {
 			return

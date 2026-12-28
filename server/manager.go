@@ -320,24 +320,48 @@ func (m *Manager) SetConcurrency(enabled bool, limit int) error {
 	return m.pg.SetSetting(settingConcurrencyOn, strconv.FormatBool(enabled))
 }
 
-// Workers returns the configured concurrent work-agent count (default 3). Read
-// per-task at engine.Run, so a change applies to tasks started afterwards.
+// MaxWorkerSlots 单任务 worker 常驻池上限。引擎为每个任务常驻这个数量的 worker
+// 循环（序号 work#1..MaxWorkerSlots），实际并发由 Workers() 设置值实时门控——
+// 保存后正在运行的任务立即按新值调整（缩容:超出的 worker 当前意图跑完后待命;
+// 扩容:空闲槽位立刻放行），无需重启任务。
+const MaxWorkerSlots = 16
+
+// workers 缓存:worker 循环每个心跳都要读一次做容量门控，直连 PG 会把设置表
+// 打成热点。3 秒 TTL 让"保存 → 热生效"的延迟稳定在秒级。
+var workersCacheMu sync.Mutex
+var workersCacheVal, workersCacheExpire = defaultWorkers, time.Time{}
+
+// Workers returns the configured concurrent work-agent count (default 3).
+// 带 3 秒缓存的热生效读取:引擎的 worker 循环每次领意图前都用它做容量门控，
+// 保存新值后数秒内对正在运行的任务生效。
 func (m *Manager) Workers() int {
-	v, ok, err := m.pg.GetSetting(settingWorkers)
-	if err != nil || !ok {
-		return defaultWorkers
+	workersCacheMu.Lock()
+	if time.Now().Before(workersCacheExpire) {
+		v := workersCacheVal
+		workersCacheMu.Unlock()
+		return v
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n <= 0 {
-		return defaultWorkers
+	workersCacheMu.Unlock()
+	v := defaultWorkers
+	if raw, ok, err := m.pg.GetSetting(settingWorkers); err == nil && ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+			v = n
+		}
 	}
-	return n
+	workersCacheMu.Lock()
+	workersCacheVal, workersCacheExpire = v, time.Now().Add(3*time.Second)
+	workersCacheMu.Unlock()
+	return v
 }
 
-// SetWorkers persists the concurrent work-agent count. Values <=0 are rejected.
+// SetWorkers persists the concurrent work-agent count. Values <=0 或超出
+// MaxWorkerSlots 都被拒绝。保存后立即失效缓存，运行中的任务数秒内热生效。
 func (m *Manager) SetWorkers(n int) error {
 	if n <= 0 {
 		return fmt.Errorf("workers 必须 >0")
+	}
+	if n > MaxWorkerSlots {
+		return fmt.Errorf("workers 最大 %d", MaxWorkerSlots)
 	}
 	return m.pg.SetSetting(settingWorkers, strconv.Itoa(n))
 }
