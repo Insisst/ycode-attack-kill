@@ -540,6 +540,9 @@ CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 -- planner 心跳触发间隔(秒);补旧库。默认 300s(5min)。见 docs/planner-trigger-impl-plan.md
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300;
+-- 任务级 worker 并发覆盖(0=跟随全局 workers 设置)。引擎按 min(覆盖值,全局值)实时
+-- 门控该任务的 worker 槽位,保存后对正在运行的任务热生效。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS workers INTEGER NOT NULL DEFAULT 0;
 -- 并发上限挂起态;补旧库。true=因并发上限排队、等待空位自动启动。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
 -- 资产覆盖度功能开关;补旧库。true(默认)=计算/展示测试覆盖度、自动累积测试范围、

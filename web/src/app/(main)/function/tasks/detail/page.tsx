@@ -72,6 +72,71 @@ function taskProfileIDs(task: Task): string[] {
   return task.llm_profile_id ? [String(task.llm_profile_id)] : [];
 }
 
+// TaskWorkerControl 任务详情头部的 worker 并发步进器:本任务可独立调整自己的
+// worker 数(热生效),上限为系统全局并发设置;显示值为任务级覆盖(0=跟随全局)。
+function TaskWorkerControl({
+  task,
+  globalWorkers,
+  onUpdated,
+}: {
+  task: Task;
+  globalWorkers: number;
+  onUpdated: () => void;
+}) {
+  const effective = task.workers && task.workers > 0 ? task.workers : globalWorkers;
+  const [val, setVal] = React.useState(effective);
+  const [saving, setSaving] = React.useState(false);
+  React.useEffect(() => {
+    setVal(task.workers && task.workers > 0 ? task.workers : globalWorkers);
+  }, [task.workers, globalWorkers]);
+
+  const apply = async (n: number) => {
+    const clamped = Math.min(Math.max(1, n), globalWorkers);
+    setVal(clamped);
+    setSaving(true);
+    try {
+      await api.setTaskWorkers(task.id, clamped);
+      toast.success(`Worker 并发已调整为 ${clamped}（热生效，当前意图不中断）`);
+      onUpdated();
+    } catch (e) {
+      toast.error(`调整失败：${(e as Error).message}`);
+      onUpdated();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="flex items-center gap-0.5 rounded-md border px-1 py-0.5"
+      title={`本任务 Worker 并发（1-${globalWorkers}，不能超过系统全局设置）；保存后热生效，正在运行的意图不中断`}
+    >
+      <span className="px-0.5 text-[11px] leading-none text-muted-foreground">Worker</span>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="size-5 rounded-sm"
+        disabled={saving || val <= 1}
+        aria-label="减少 worker"
+        onClick={() => void apply(val - 1)}
+      >
+        −
+      </Button>
+      <span className="min-w-5 text-center font-mono text-xs font-semibold">{val}</span>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="size-5 rounded-sm"
+        disabled={saving || val >= globalWorkers}
+        aria-label="增加 worker"
+        onClick={() => void apply(val + 1)}
+      >
+        +
+      </Button>
+    </div>
+  );
+}
+
 function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: LLMProfile[]; onUpdated: () => void }) {
   const [open, setOpen] = React.useState(false);
   const [profileIDs, setProfileIDs] = React.useState<string[]>(() => taskProfileIDs(task));
@@ -220,11 +285,17 @@ function TaskDetailInner() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
 
+  const [globalWorkers, setGlobalWorkers] = React.useState(3);
+
   React.useEffect(() => {
     api
       .llmProfiles()
       .then(setProfiles)
       .catch(() => setProfiles([]));
+    api
+      .settings()
+      .then((s) => setGlobalWorkers(s.workers ?? 3))
+      .catch(() => {});
   }, []);
 
   React.useEffect(() => {
@@ -370,6 +441,8 @@ function TaskDetailInner() {
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
+          <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
+          <TaskWorkerControl task={task} globalWorkers={globalWorkers} onUpdated={load} />
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />

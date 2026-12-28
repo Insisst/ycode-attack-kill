@@ -922,6 +922,16 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	}
 }
 
+// effectiveWorkers 计算任务实际生效的 worker 并发:任务级覆盖(Workers>0)与全局
+// 设置取小者——任务级不能超过系统全局配置;无覆盖时即全局值。
+func (e *Engine) effectiveWorkers(t *Task) int {
+	global := e.m.Workers()
+	if t.Workers > 0 && t.Workers < global {
+		return t.Workers
+	}
+	return global
+}
+
 // workerSlot 解析 worker 名（work#N）里的槽位号；解析失败按 1 处理（永远放行）。
 func workerSlot(name string) int {
 	n, err := strconv.Atoi(strings.TrimPrefix(name, "work#"))
@@ -966,10 +976,11 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			}
 			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
 		}
-		// 工作并发热生效:槽位号超出当前设置(Workers())的 worker 在这里待命——
-		// 不领新意图,在跑的意图自然收尾;设置调大后空闲槽位立刻放行。每轮重读
-		// 设置(Manager.Workers 带 3s 缓存),保存后数秒内对运行中的任务生效。
-		if slot := workerSlot(name); slot > e.m.Workers() {
+		// 工作并发热生效:槽位号超出该任务生效并发(effectiveWorkers:任务级覆盖与
+		// 全局设置取小者,任务级不能超过系统全局)的 worker 在这里待命——不领新意图,
+		// 在跑的意图自然收尾;调大后空闲槽位立刻放行。每轮重读(Workers() 带 3s 缓存),
+		// 全局设置或任务级覆盖保存后数秒内对运行中的任务生效。
+		if slot := workerSlot(name); slot > e.effectiveWorkers(t) {
 			if sleepCtx(ctx, 2*time.Second) {
 				return
 			}
