@@ -948,6 +948,16 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			return
 		default:
 		}
+		// 容量门控前置 + 慢轮询:被关住的槽位(超出当前并发设置)不解析 LLM 配置、
+		// 不做任何状态检查,只按 10 秒慢节奏确认"是否有空位"——空转开销趋近于零。
+		// 门生效延迟放宽到 ≤10s(用户要求:生效可以慢,不能占资源);活动槽位不受影响,
+		// 仍走下方原有的快速节奏。
+		if slot := workerSlot(name); slot > e.effectiveWorkers(t) {
+			if sleepCtx(ctx, 10*time.Second) {
+				return
+			}
+			continue
+		}
 		_, worker := e.snapshotFor(t)
 		if worker == nil {
 			if sleepCtx(ctx, 1500*time.Millisecond) {
@@ -975,16 +985,6 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 				return
 			}
 			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
-		}
-		// 工作并发热生效:槽位号超出该任务生效并发(effectiveWorkers:任务级覆盖与
-		// 全局设置取小者,任务级不能超过系统全局)的 worker 在这里待命——不领新意图,
-		// 在跑的意图自然收尾;调大后空闲槽位立刻放行。每轮重读(Workers() 带 3s 缓存),
-		// 全局设置或任务级覆盖保存后数秒内对运行中的任务生效。
-		if slot := workerSlot(name); slot > e.effectiveWorkers(t) {
-			if sleepCtx(ctx, 2*time.Second) {
-				return
-			}
-			continue
 		}
 		if !e.beginTaskOperation(t.ID) {
 			return
