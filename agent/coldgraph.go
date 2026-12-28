@@ -86,7 +86,10 @@ func isLiveIntent(n cgNode) bool {
 		return false
 	}
 	switch n.State {
-	case "open", "running", "paused":
+	case "open", "running", "paused", "blocked":
+		// blocked 也算活意图:撞 LLM 配额/临时依赖的意图处于"等待恢复"态,引擎
+		// 特意不给它落终态就是为了之后能继续。若把它当可折叠垃圾,配额一恢复
+		// 规划者会发现意图凭空消失,只能重派——正是"意图两次落图消失零执行"的根因。
 		return true
 	}
 	return false
