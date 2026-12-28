@@ -61,14 +61,17 @@ type Task struct {
 	CoverageEnabled      bool `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
 	// 任务级 worker 并发覆盖(0=跟随全局 Workers() 设置)。引擎按 min(覆盖值,全局值)
 	// 实时门控该任务的 worker 槽位;UpdateTaskMetadata 保存后热生效。
-	Workers     int                    `json:"workers"`
-	FirstRunAt  int64                  `json:"first_run_at,omitempty"`
-	DeadlineAt  int64                  `json:"deadline_at,omitempty"`
-	Store       *pgdb.ExplorationStore `json:"-"`
-	Guard       *guard.Guard           `json:"-"`
-	notify      chan struct{}
-	lifecycleMu sync.RWMutex
-	llmMu       sync.RWMutex
+	Workers int `json:"workers"`
+	// workersWake 任务级并发变更的唤醒通道(与全局 workersWake 同一套关闭广播模式)。
+	workersWakeMu sync.Mutex
+	workersWake   chan struct{}
+	FirstRunAt    int64                  `json:"first_run_at,omitempty"`
+	DeadlineAt    int64                  `json:"deadline_at,omitempty"`
+	Store         *pgdb.ExplorationStore `json:"-"`
+	Guard         *guard.Guard           `json:"-"`
+	notify        chan struct{}
+	lifecycleMu   sync.RWMutex
+	llmMu         sync.RWMutex
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -231,6 +234,10 @@ type Manager struct {
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
+	// workersWake 全局 worker 并发变更的广播通道:关闭即广播,所有被容量门控关住的
+	// worker 立刻醒来重查(事件驱动,平时零轮询)。每次广播后换新通道。
+	workersWakeMu sync.Mutex
+	workersWake   chan struct{}
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
 	// this outer write lock an older request could commit first and publish last.
@@ -334,6 +341,25 @@ const MaxWorkerSlots = 16
 var workersCacheMu sync.Mutex
 var workersCacheVal, workersCacheExpire = defaultWorkers, time.Time{}
 
+// NotifyGlobalWorkersChanged 广播"全局 worker 并发已变更":关闭当前通道并换新,
+// 所有等在旧通道上的容量门控循环立刻醒来重查。
+func (m *Manager) NotifyGlobalWorkersChanged() {
+	m.workersWakeMu.Lock()
+	ch := m.workersWake
+	m.workersWake = make(chan struct{})
+	m.workersWakeMu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+// WorkersWakeCh 返回当前的全局唤醒通道(关闭即广播)。
+func (m *Manager) WorkersWakeCh() <-chan struct{} {
+	m.workersWakeMu.Lock()
+	defer m.workersWakeMu.Unlock()
+	return m.workersWake
+}
+
 // Workers returns the configured concurrent work-agent count (default 3).
 // 带 3 秒缓存的热生效读取:引擎的 worker 循环每次领意图前都用它做容量门控，
 // 保存新值后数秒内对正在运行的任务生效。
@@ -366,7 +392,31 @@ func (m *Manager) SetWorkers(n int) error {
 	if n > MaxWorkerSlots {
 		return fmt.Errorf("workers 最大 %d", MaxWorkerSlots)
 	}
+	defer func() {
+		workersCacheMu.Lock()
+		workersCacheExpire = time.Time{} // 立即失效缓存
+		workersCacheMu.Unlock()
+		m.NotifyGlobalWorkersChanged() // 广播:被关住的槽位秒级醒来重查
+	}()
 	return m.pg.SetSetting(settingWorkers, strconv.Itoa(n))
+}
+
+// NotifyTaskWorkersChanged 广播该任务的并发覆盖已变更(关闭通道换新)。
+func (t *Task) NotifyTaskWorkersChanged() {
+	t.workersWakeMu.Lock()
+	ch := t.workersWake
+	t.workersWake = make(chan struct{})
+	t.workersWakeMu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+// TaskWorkersWakeCh 返回该任务当前的唤醒通道。
+func (t *Task) TaskWorkersWakeCh() <-chan struct{} {
+	t.workersWakeMu.Lock()
+	defer t.workersWakeMu.Unlock()
+	return t.workersWake
 }
 
 // Enrich returns the asset auto-completion engine (may be nil if init failed).
@@ -406,7 +456,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), workersWake: make(chan struct{})}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -938,6 +988,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	// worker 覆盖值直接写 Task 字段:引擎的容量门控按最新值实时生效(热生效),
 	// 不走 lifecycle 快照(门控读的是 Task.Workers 本身)。
 	task.Workers = updated.Workers
+	task.NotifyTaskWorkersChanged() // 广播唤醒该任务被关住的槽位
 	return task, nil
 }
 
