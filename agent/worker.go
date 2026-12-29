@@ -380,6 +380,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	base = append(base, apkStaticTool())
 	base = append(base, multiCloudAKTool())
 	base = append(base, cyberspaceReconTool())
+	// 联网搜索 bing-cn（自研,国内直连）:norma 库不认识该 backend,改由工具列表注入。
+	if w.webSearch.Enabled && isBingCNSearchBackend(w.webSearch.Backend) {
+		base = append(base, bingCNSearchTool())
+	}
 	base = append(base, w.extraTools...)
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
@@ -448,7 +452,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       w.webSearch.Enabled,
+		EnableWebSearch:       w.webSearch.Enabled && !isBingCNSearchBackend(w.webSearch.Backend),
 		WebSearchBackend:      w.webSearch.Backend,
 		BraveSearchAPIKey:     w.webSearch.BraveKey,
 		TavilySearchAPIKey:    w.webSearch.TavilyKey,

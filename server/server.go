@@ -3755,6 +3755,16 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wall)
 	defer cancel()
+	if strings.EqualFold(strings.TrimSpace(backend), "bing-cn") {
+		// 自研 Bing 国内版后端：norma 库 WebSearchProbe 不认识该 backend，走同一实现。
+		bres, berr := agent.BingCNSearch(ctx, probeQuery, 3)
+		if berr != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": berr.Error(), "backend": backend})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "count": len(bres), "backend": backend})
+		return
+	}
 	results, err := actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})

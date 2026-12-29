@@ -84,7 +84,7 @@ export default function SystemSettingsPage() {
       .setSettings({ workers: n })
       .then((s) => {
         apply(s);
-        toast.success("已保存并发工作 agent 数（对之后启动的任务生效）");
+        toast.success("已保存并发工作 agent 数（全局热生效，正在运行的任务数秒内调整）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingWorkers(false));
@@ -578,6 +578,7 @@ export default function SystemSettingsPage() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="ddgs">DuckDuckGo（ddgs · 免费无 Key）</SelectItem>
+                    <SelectItem value="bing-cn">Bing 国内版（免 Key · 国内直连推荐）</SelectItem>
                     <SelectItem value="brave-free">Brave（免费版 · 需 Key）</SelectItem>
                     <SelectItem value="tavily">Tavily（需 Key）</SelectItem>
                     <SelectItem value="deepseek">DeepSeek（官方）</SelectItem>
@@ -753,8 +754,8 @@ export default function SystemSettingsPage() {
               工作并发 · Work Agent 数
             </CardTitle>
             <CardDescription>
-              每个任务并发运行的工作 agent 数量（默认 3）。数值越大并发探测越多、消耗也越高。修改后
-              <b>对之后启动的任务生效</b>，正在运行的任务不受影响。
+              每个任务并发运行的工作 agent 数量（默认 3，最大 16）。数值越大并发探测越多、消耗也越高。保存后<b>全局热生效</b>：
+              正在运行的任务数秒内按新值调整（调大立即有新 worker 放行；调小后超出的 worker 在当前意图完成后待命），无需重启任务。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
@@ -762,6 +763,7 @@ export default function SystemSettingsPage() {
               <Input
                 type="number"
                 min={1}
+                max={16}
                 className="w-32 font-mono text-sm"
                 placeholder="3"
                 value={workers}
