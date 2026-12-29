@@ -80,6 +80,6 @@ except Exception:
 
 md = '\n'.join(out)
 fn = f'intel_{(cve or kw).replace(" ","_")[:40]}.md'
-io.open(fn, 'w', encoding='utf-8').write(md)
+open(fn, 'w', encoding='utf-8').write(md)
 print(md[:4000])
 print(f'\n[saved] {fn}')
